@@ -14,6 +14,8 @@ from starcineplex_notifier import (
     StarCineplexClient,
     build_discord_payload,
     evaluate_movie_availability,
+    load_config,
+    main,
     parse_movie_slug,
     run_check_cycle,
 )
@@ -223,3 +225,42 @@ def test_state_prevents_duplicate_notifications(tmp_path: Path, monkeypatch: pyt
     run_check_cycle(client, ["dune-part-three"], "https://discord.com/api/webhooks/1/x", state)
     run_check_cycle(client, ["dune-part-three"], "https://discord.com/api/webhooks/1/x", state)
     assert sent == ["dune-part-three"]
+
+
+def test_load_config_gracefully_handles_missing_and_invalid_files(tmp_path: Path) -> None:
+    # Missing file
+    assert load_config(tmp_path / "does-not-exist.json") == {}
+
+    # Malformed JSON
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+    assert load_config(bad_json) == {}
+
+    # Non-object JSON
+    list_json = tmp_path / "list.json"
+    list_json.write_text('["a", "b"]', encoding="utf-8")
+    assert load_config(list_json) == {}
+
+    # Invalid field types sanitized gracefully
+    weird_fields = tmp_path / "weird.json"
+    weird_fields.write_text('{"movies": "single-string", "discord_webhook_url": 123}', encoding="utf-8")
+    assert load_config(weird_fields) == {}
+
+    # Valid config with extra whitespace and mixed entries
+    valid = tmp_path / "valid.json"
+    valid.write_text(
+        '{"movies": ["  dune-part-three ", "", 42], "discord_webhook_url": " https://discord.com/api/webhooks/1/x "}',
+        encoding="utf-8",
+    )
+    assert load_config(valid) == {
+        "movies": ["dune-part-three"],
+        "discord_webhook_url": "https://discord.com/api/webhooks/1/x",
+    }
+
+
+def test_main_exits_cleanly_without_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MOVIES", raising=False)
+    monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
+    exit_code = main(["--config", str(tmp_path / "missing.json")])
+    assert exit_code == 2
+

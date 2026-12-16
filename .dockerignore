@@ -1,0 +1,10 @@
+.git
+.gitignore
+.pytest_cache
+__pycache__
+*.pyc
+tests/
+config.json
+notified_state.json
+data/
+README.md

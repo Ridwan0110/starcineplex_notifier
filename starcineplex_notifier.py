@@ -579,6 +579,7 @@ class NotificationState:
         return {"notified": {}}
 
     def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(
             json.dumps(self._data, indent=2, ensure_ascii=False), encoding="utf-8"
         )
@@ -601,9 +602,74 @@ class NotificationState:
 
 
 def load_config(config_path: Path) -> dict[str, Any]:
+    """Load and validate JSON config gracefully, returning {} if missing or invalid."""
     if not config_path.exists():
+        logger.info(
+            "Config file '%s' not found; using CLI arguments and environment variables.",
+            config_path,
+        )
         return {}
-    return json.loads(config_path.read_text(encoding="utf-8"))
+
+    if not config_path.is_file():
+        logger.warning(
+            "Config path '%s' is not a file; ignoring config.",
+            config_path,
+        )
+        return {}
+
+    try:
+        raw_text = config_path.read_text(encoding="utf-8")
+        parsed = json.loads(raw_text)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        logger.warning(
+            "Failed to parse config file '%s' (%s); ignoring config.",
+            config_path,
+            exc,
+        )
+        return {}
+
+    if not isinstance(parsed, dict):
+        logger.warning(
+            "Config file '%s' must contain a JSON object, got %s; ignoring config.",
+            config_path,
+            type(parsed).__name__,
+        )
+        return {}
+
+    sanitized: dict[str, Any] = {}
+    if "movies" in parsed:
+        raw_movies = parsed["movies"]
+        if isinstance(raw_movies, list):
+            sanitized["movies"] = [
+                m.strip() for m in raw_movies if isinstance(m, str) and m.strip()
+            ]
+            if len(sanitized["movies"]) != len(raw_movies):
+                logger.warning(
+                    "Ignored non-string or empty movie entries in '%s'.", config_path
+                )
+        else:
+            logger.warning(
+                "Invalid 'movies' field in '%s' (expected list); ignoring it.",
+                config_path,
+            )
+
+    if "discord_webhook_url" in parsed:
+        raw_webhook = parsed["discord_webhook_url"]
+        if isinstance(raw_webhook, str) and raw_webhook.strip():
+            sanitized["discord_webhook_url"] = raw_webhook.strip()
+        else:
+            logger.warning(
+                "Invalid 'discord_webhook_url' in '%s' (expected non-empty string); ignoring it.",
+                config_path,
+            )
+
+    return sanitized
+
+
+def _parse_movies_env(value: str | None) -> list[str]:
+    if not value:
+        return []
+    return [item.strip() for item in value.split(",") if item.strip()]
 
 
 def run_check_cycle(
@@ -649,61 +715,103 @@ def run_check_cycle(
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
+    epilog = (
+        "Examples:\n"
+        "  Check once using config.json:\n"
+        "    python starcineplex_notifier.py\n\n"
+        "  Dry-run specific movies without sending Discord alerts (works without config.json):\n"
+        "    python starcineplex_notifier.py --dry-run dune-part-three avengers-doomsday\n\n"
+        "  Watch continuously every 5 minutes using environment variables:\n"
+        "    MOVIES=avengers-doomsday DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/... \\\n"
+        "      python starcineplex_notifier.py --watch --interval 300\n\n"
+        "Environment Variables:\n"
+        "  DISCORD_WEBHOOK_URL  Discord webhook URL (used if --webhook is not set)\n"
+        "  MOVIES               Comma-separated movie URLs or slugs (used if positional movies are not set)\n"
+        "  STATE_FILE           Default path for notification state JSON (used if --state is not set)\n"
+    )
     parser = argparse.ArgumentParser(
-        description="Check Star Cineplex movie ticket availability and notify via Discord."
+        prog="starcineplex_notifier.py",
+        description=(
+            "Monitor Star Cineplex movie ticket availability via public catalog/inventory APIs "
+            "and send a Discord Webhook embed when tickets go on sale."
+        ),
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "movies",
         nargs="*",
-        help="Star Cineplex movie URLs or slugs to monitor (overrides config.json).",
+        metavar="MOVIE",
+        help=(
+            "One or more Star Cineplex movie URLs or slugs to check "
+            "(e.g. 'avengers-doomsday' or 'https://starcineplex.com/movies/avengers-doomsday'). "
+            "Overrides MOVIES env var and config.json."
+        ),
     )
     parser.add_argument(
         "--config",
         type=Path,
         default=DEFAULT_CONFIG_PATH,
-        help="Path to JSON config file (default: config.json).",
+        metavar="PATH",
+        help=(
+            "Path to JSON configuration file containing 'movies' and 'discord_webhook_url'. "
+            "Missing or invalid config files are logged and skipped gracefully "
+            f"(default: {DEFAULT_CONFIG_PATH})."
+        ),
     )
     parser.add_argument(
         "--state",
         type=Path,
-        default=DEFAULT_STATE_PATH,
-        help="Path to notification state JSON file (default: notified_state.json).",
+        default=Path(os.environ.get("STATE_FILE") or DEFAULT_STATE_PATH),
+        metavar="PATH",
+        help=(
+            "Path to the JSON file tracking already-notified movies to prevent duplicate alerts "
+            f"(default: STATE_FILE env var or {DEFAULT_STATE_PATH})."
+        ),
     )
     parser.add_argument(
         "--webhook",
         default=None,
-        help="Discord webhook URL (overrides DISCORD_WEBHOOK_URL env and config.json).",
+        metavar="URL",
+        help=(
+            "Discord webhook URL for alerts. Overrides DISCORD_WEBHOOK_URL env var and config.json. "
+            "Not required when --dry-run is set."
+        ),
     )
     parser.add_argument(
         "--watch",
         action="store_true",
-        help="Continuously poll on an interval instead of exiting after one check.",
+        help="Run continuously in a loop, polling every --interval seconds instead of exiting after one check.",
     )
     parser.add_argument(
         "--interval",
         type=int,
         default=300,
-        help="Polling interval in seconds when --watch is enabled (default: 300).",
+        metavar="SECONDS",
+        help="Polling interval in seconds when --watch is enabled. Minimum enforced is 10s (default: 300).",
     )
     parser.add_argument(
         "--strict-future",
         action="store_true",
-        help="Require at least one show whose online sales cutoff has not passed yet.",
+        help=(
+            "Require at least one show whose online sales cutoff has not passed yet at check time "
+            "(useful late at night to ignore earlier shows from the same day)."
+        ),
     )
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Send Discord notification even if the movie was already notified.",
+        help="Send a Discord alert even if the movie slug is already recorded in the state file.",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Check availability and print results without sending Discord alerts.",
+        help="Evaluate availability and log results without posting to Discord or updating state.",
     )
     parser.add_argument(
         "--verbose",
         action="store_true",
-        help="Enable debug logging.",
+        help="Enable verbose DEBUG-level logging.",
     )
     return parser
 
@@ -718,11 +826,18 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     cfg = load_config(args.config)
-    movies: list[str] = args.movies or list(cfg.get("movies") or [])
+    movies: list[str] = (
+        args.movies
+        or _parse_movies_env(os.environ.get("MOVIES"))
+        or list(cfg.get("movies") or [])
+    )
     if not movies:
-        parser.error(
-            "No movies specified. Pass movie URLs/slugs as arguments or configure them in config.json."
+        logger.error(
+            "No movies configured. Pass movie URLs/slugs on the CLI, set MOVIES env var, "
+            "or provide a valid 'movies' list in '%s'.",
+            args.config,
         )
+        return 2
 
     webhook_url = (
         args.webhook
@@ -730,9 +845,17 @@ def main(argv: list[str] | None = None) -> int:
         or cfg.get("discord_webhook_url")
     )
     if not args.dry_run and not webhook_url:
-        parser.error(
-            "No Discord webhook URL provided. Set --webhook, DISCORD_WEBHOOK_URL, or config.json."
+        logger.error(
+            "No Discord webhook URL configured. Set --webhook, DISCORD_WEBHOOK_URL env var, "
+            "or 'discord_webhook_url' in '%s' (or use --dry-run).",
+            args.config,
         )
+        return 2
+
+    interval = args.interval
+    if args.watch and interval < 10:
+        logger.warning("Interval %ds is below minimum; clamping to 10s.", interval)
+        interval = 10
 
     client = StarCineplexClient()
     state = NotificationState(args.state)
@@ -748,16 +871,23 @@ def main(argv: list[str] | None = None) -> int:
                 force=args.force,
                 strict_future=args.strict_future,
             )
-        except StarCineplexError as exc:
+        except (StarCineplexError, ValueError) as exc:
             logger.error("Check cycle failed: %s", exc)
             if not args.watch:
                 return 1
+        except KeyboardInterrupt:
+            logger.info("Interrupted; exiting cleanly.")
+            return 0
 
         if not args.watch:
             return 0
 
-        logger.info("Sleeping %d seconds before next check...", args.interval)
-        time.sleep(max(10, args.interval))
+        logger.info("Sleeping %d seconds before next check...", interval)
+        try:
+            time.sleep(interval)
+        except KeyboardInterrupt:
+            logger.info("Interrupted during sleep; exiting cleanly.")
+            return 0
 
 
 if __name__ == "__main__":

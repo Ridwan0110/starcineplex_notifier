@@ -1,0 +1,18 @@
+services:
+  starcineplex-notifier:
+    build: .
+    container_name: starcineplex-notifier
+    restart: unless-stopped
+    environment:
+      # Optional: override config.json values via environment variables
+      # DISCORD_WEBHOOK_URL: "https://discord.com/api/webhooks/..."
+      # MOVIES: "https://starcineplex.com/movies/avengers-doomsday"
+      STATE_FILE: "/app/data/notified_state.json"
+    volumes:
+      - ./config.json:/app/config.json:ro
+      - notifier_data:/app/data
+    # Override default CMD if you want a custom interval or flags:
+    # command: ["--watch", "--interval", "180"]
+
+volumes:
+  notifier_data:
