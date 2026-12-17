@@ -46,6 +46,7 @@ Precedence order: **CLI arguments > Environment variables > `config.json`**.
 | `--strict-future` | — | `False` | Require at least one show whose online sales cutoff has not passed yet. |
 | `--force` | — | `False` | Send Discord notifications even if the movie is already in the state file. |
 | `--dry-run` | — | `False` | Evaluate and log availability without sending Discord alerts or writing state. |
+| `--join-queue` | — | `False` | Launch `starcineplex_queue_join.py`: prioritize matching shows, open the #1 seat map in your default browser, play a ~5s alarm, and send an OS desktop notification. |
 | `--verbose` | — | `False` | Enable `DEBUG` level logging. |
 | `-h`, `--help` | — | — | Show full CLI help message and exit. |
 
@@ -73,6 +74,13 @@ Send an alert even if `notified_state.json` already recorded the movie:
 
 ```bash
 python starcineplex_notifier.py --force https://starcineplex.com/movies/dune-part-three
+```
+
+Run locally with **Queue-Join Assist** (`--join-queue`) to prioritize matching shows, open the #1 seat map in your default browser, play a 5-second alarm, and send an OS notification:
+
+```bash
+python starcineplex_notifier.py avengers-doomsday \
+  --date 2026-12-20 --hall "Hall 6" --min-seats 2 --join-queue --watch --interval 10
 ```
 
 ## Docker Usage
