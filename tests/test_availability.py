@@ -16,10 +16,12 @@ from starcineplex_notifier import (
     _format_alert_tag,
     build_discord_payload,
     evaluate_movie_availability,
+    format_startup_summary,
     load_config,
     main,
     parse_movie_slug,
     run_check_cycle,
+    validate_startup_settings,
 )
 
 
@@ -32,15 +34,25 @@ class FakeClient(StarCineplexClient):
         shows: dict[str, list[dict[str, Any]]],
         on_sale_ids: set[str],
         venues: dict[str, str] | None = None,
-        halls: dict[str, dict[str, str]] | None = None,
+        halls: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         self._movies = movies
         self._shows = shows
         self._on_sale_ids = on_sale_ids
         self._venues = venues or {"v1": "Bashundhara City, Dhaka"}
         self._halls = halls or {
-            "h1": {"name": "Hall 1", "tier": "Premium"},
-            "h6": {"name": "Hall 6 (Atmos)", "tier": "Atmos"},
+            "h1": {
+                "name": "Hall 1",
+                "tier": "Premium",
+                "venue_name": "Bashundhara City, Dhaka",
+                "capacity": 248,
+            },
+            "h6": {
+                "name": "Hall 6 (Atmos)",
+                "tier": "Atmos",
+                "venue_name": "Bashundhara City, Dhaka",
+                "capacity": 231,
+            },
         }
         self.session = None
         self._venues_cache = None
@@ -59,8 +71,18 @@ class FakeClient(StarCineplexClient):
     def get_venues_map(self, refresh: bool = False) -> dict[str, str]:
         return self._venues
 
-    def get_halls_map(self, refresh: bool = False) -> dict[str, dict[str, str]]:
+    def get_halls_map(self, refresh: bool = False) -> dict[str, dict[str, Any]]:
         return self._halls
+
+    def get_catalog_movies(self, listing: str | None = None) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        for m in self._movies.values():
+            if listing == "on-sale" and not m.get("isNowShowing"):
+                continue
+            if listing == "coming-soon" and not m.get("isUpcoming"):
+                continue
+            results.append(m)
+        return results
 
 
 def _sample_movie(
@@ -285,7 +307,8 @@ def test_load_config_gracefully_handles_missing_and_invalid_files(tmp_path: Path
 def test_main_exits_cleanly_without_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MOVIES", raising=False)
     monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
-    exit_code = main(["--config", str(tmp_path / "missing.json")])
+    fake = FakeClient(movies={}, shows={}, on_sale_ids=set())
+    exit_code = main(["--config", str(tmp_path / "missing.json")], client=fake)
     assert exit_code == 2
 
 
@@ -448,4 +471,147 @@ def test_restock_re_alerts_after_show_sells_out(
         filters=filters, alert_on_restock=True,
     )
     assert alerts == [("NEW", "dec20-h6"), ("RESTOCK", "dec20-h6")]
+
+
+def test_validate_startup_settings_collects_all_errors_and_options() -> None:
+    now = datetime(2026, 12, 17, 14, 0, tzinfo=DHAKA_TZ)
+    client = FakeClient(
+        movies={
+            "dune-part-three": _sample_movie(
+                "m1", "dune-part-three", "Dune: Part Three", is_now_showing=True, is_upcoming=False
+            ),
+            "avengers-doomsday": _sample_movie(
+                "m2", "avengers-doomsday", "Avengers: Doomsday", is_now_showing=False, is_upcoming=True
+            ),
+        },
+        shows={"m1": [_sample_show("s1", "2026-12-18", "11:00", hall_id="h6", seats=50)]},
+        on_sale_ids={"m1"},
+        venues={"v1": "Bashundhara City, Dhaka", "v2": "SKS Tower, Mohakhali"},
+    )
+    bad_filters = ShowFilters(
+        dates=("2026-12-01", "not-a-date"),
+        halls=("Hall 99",),
+        tiers=("IMAX",),
+        venues=("Jamuna Future Park",),
+        formats=("4DX",),
+        min_seats=0,
+    )
+    errors = validate_startup_settings(
+        client,
+        movies=["missing-film"],
+        filters=bad_filters,
+        webhook_url="https://example.com/bad",
+        dry_run=False,
+        watch=True,
+        interval=0,
+        now=now,
+    )
+    combined = "\n".join(errors)
+    # Every single setting/filter failure must be reported together
+    assert len(errors) >= 8
+    assert "Webhook:" in combined
+    assert "Interval:" in combined
+    assert "Movie 'missing-film':" in combined and "dune-part-three" in combined
+    assert "Date '2026-12-01':" in combined
+    assert "Date 'not-a-date':" in combined
+    assert "Venue 'Jamuna Future Park':" in combined and "SKS Tower, Mohakhali" in combined
+    assert "Hall 'Hall 99':" in combined and "Hall 6 (Atmos)" in combined
+    assert "Tier 'IMAX':" in combined and "Atmos" in combined
+    assert "Format '4DX':" in combined and "3D" in combined
+    assert "Min seats:" in combined
+
+
+def test_validate_startup_settings_combined_infeasible_and_capacity() -> None:
+    now = datetime(2026, 12, 17, 14, 0, tzinfo=DHAKA_TZ)
+    client = FakeClient(
+        movies={
+            "avengers-doomsday": _sample_movie(
+                "m2", "avengers-doomsday", "Avengers: Doomsday", is_now_showing=True, is_upcoming=False
+            )
+        },
+        shows={},
+        on_sale_ids={"m2"},
+        venues={"v1": "Bashundhara City, Dhaka", "v2": "SKS Tower, Mohakhali"},
+        halls={
+            "h6": {
+                "name": "Hall 6 (Atmos)",
+                "tier": "Atmos",
+                "venue_name": "Bashundhara City, Dhaka",
+                "capacity": 231,
+            },
+            "h2": {
+                "name": "Hall 2",
+                "tier": "Atmos",
+                "venue_name": "SKS Tower, Mohakhali",
+                "capacity": 264,
+            },
+        },
+    )
+    # SKS Tower does not have Hall 6
+    infeasible = validate_startup_settings(
+        client,
+        movies=["avengers-doomsday"],
+        filters=ShowFilters(venues=("SKS Tower",), halls=("Hall 6",)),
+        webhook_url=None,
+        dry_run=True,
+        watch=False,
+        interval=300,
+        now=now,
+    )
+    assert len(infeasible) == 1
+    assert "Combined filters" in infeasible[0]
+    assert "SKS Tower, Mohakhali -> Hall 2 [Atmos]" in infeasible[0]
+
+    # min_seats=300 exceeds Hall 6 capacity of 231
+    too_many = validate_startup_settings(
+        client,
+        movies=["avengers-doomsday"],
+        filters=ShowFilters(halls=("Hall 6",), min_seats=300),
+        webhook_url=None,
+        dry_run=True,
+        watch=False,
+        interval=300,
+        now=now,
+    )
+    assert len(too_many) == 1
+    assert "231 seats" in too_many[0]
+
+
+def test_startup_summary_prints_settings_and_filters(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = FakeClient(
+        movies={
+            "avengers-doomsday": _sample_movie(
+                "m2", "avengers-doomsday", "Avengers: Doomsday", is_now_showing=True, is_upcoming=False
+            )
+        },
+        shows={},
+        on_sale_ids=set(),
+    )
+    exit_code = main(
+        [
+            "--config",
+            str(tmp_path / "missing.json"),
+            "--dry-run",
+            "avengers-doomsday",
+            "--date",
+            "2099-12-20",
+            "--hall",
+            "Hall 6",
+            "--min-seats",
+            "2",
+            "--mention",
+            "@everyone",
+        ],
+        client=fake,
+    )
+    assert exit_code == 0
+    captured = capsys.readouterr().out
+    assert "Startup Settings & Filters" in captured
+    assert "avengers-doomsday" in captured
+    assert "2099-12-20" in captured
+    assert "Hall 6" in captured
+    assert "Min seats    : 2" in captured
+    assert "@everyone" in captured
 
