@@ -264,3 +264,33 @@ def test_main_exits_cleanly_without_config(tmp_path: Path, monkeypatch: pytest.M
     exit_code = main(["--config", str(tmp_path / "missing.json")])
     assert exit_code == 2
 
+
+def test_state_permission_error_does_not_crash_or_spam(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[str] = []
+    monkeypatch.setattr(
+        "starcineplex_notifier.send_discord_alert",
+        lambda url, avail, session=None: sent.append(avail.slug),
+    )
+
+    client = FakeClient(
+        movies={
+            "dune-part-three": _sample_movie(
+                "m1", "dune-part-three", "Dune: Part Three", is_now_showing=True, is_upcoming=False
+            )
+        },
+        shows={"m1": [_sample_show("s1", "2099-12-17", "10:50", seats=10)]},
+        on_sale_ids={"m1"},
+    )
+    state = NotificationState(tmp_path / "readonly" / "state.json")
+
+    def deny_write(*args: Any, **kwargs: Any) -> None:
+        raise PermissionError(13, "Permission denied", str(state.path))
+
+    monkeypatch.setattr(Path, "write_text", deny_write)
+
+    run_check_cycle(client, ["dune-part-three"], "https://discord.com/api/webhooks/1/x", state)
+    run_check_cycle(client, ["dune-part-three"], "https://discord.com/api/webhooks/1/x", state)
+    assert sent == ["dune-part-three"]
+
