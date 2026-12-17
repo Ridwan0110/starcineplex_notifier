@@ -209,7 +209,7 @@ class StarCineplexClient:
         self.api_base_url = api_base_url.rstrip("/")
         self.session = session or _build_session(timeout=timeout)
         self._venues_cache: dict[str, str] | None = None
-        self._halls_cache: dict[str, dict[str, str]] | None = None
+        self._halls_cache: dict[str, dict[str, Any]] | None = None
         self._listing_ids_cache: set[str] | None = None
 
     def _get_json(self, path: str, allow_404: bool = False) -> Any:
@@ -272,8 +272,8 @@ class StarCineplexClient:
         self._venues_cache = mapping
         return mapping
 
-    def get_halls_map(self, refresh: bool = False) -> dict[str, dict[str, str]]:
-        """Fetch hall names and tiers (e.g. 'Hall 6 (Atmos)', 'Atmos') keyed by hall UUID."""
+    def get_halls_map(self, refresh: bool = False) -> dict[str, dict[str, Any]]:
+        """Fetch hall names, tiers, venues, and capacities keyed by hall UUID."""
         if self._halls_cache is not None and not refresh:
             return self._halls_cache
         try:
@@ -282,7 +282,7 @@ class StarCineplexClient:
             logger.warning("Could not fetch hall metadata (%s); hall filtering limited.", exc)
             return {}
 
-        mapping: dict[str, dict[str, str]] = {}
+        mapping: dict[str, dict[str, Any]] = {}
         if isinstance(halls, list):
             for hall in halls:
                 hid = hall.get("id")
@@ -290,9 +290,28 @@ class StarCineplexClient:
                     continue
                 name = _extract_localized(hall.get("name"), hid)
                 tier = str(hall.get("tier") or "")
-                mapping[hid] = {"name": name, "tier": tier}
+                venue_name = _extract_localized(hall.get("venueName"), "")
+                capacity = int(hall.get("capacity") or 0)
+                mapping[hid] = {
+                    "name": name,
+                    "tier": tier,
+                    "venue_name": venue_name,
+                    "capacity": capacity,
+                }
         self._halls_cache = mapping
         return mapping
+
+    def get_catalog_movies(self, listing: str | None = None) -> list[dict[str, Any]]:
+        """Fetch catalog movie summaries (optionally filtered by 'on-sale' or 'coming-soon')."""
+        path = "/catalog/api/movies"
+        if listing:
+            path = f"{path}?listing={listing}"
+        try:
+            data = self._get_json(path)
+            return data if isinstance(data, list) else []
+        except StarCineplexError as exc:
+            logger.warning("Could not fetch movie catalog list (%s).", exc)
+            return []
 
     def clear_cycle_caches(self) -> None:
         """Reset per-poll caches between monitoring iterations."""
@@ -335,7 +354,7 @@ def _is_bookable_show(
     today_bd: str,
     now_bd: datetime,
     venues_map: dict[str, str],
-    halls_map: dict[str, dict[str, str]],
+    halls_map: dict[str, dict[str, Any]],
     filters: ShowFilters | None = None,
 ) -> tuple[bool, ShowInfo | None]:
     """Check whether a raw show record is online-sellable and matches optional filters."""
@@ -1279,7 +1298,283 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def _mask_webhook_url(webhook_url: str | None) -> str:
+    if not webhook_url:
+        return "(none)"
+    parts = webhook_url.rstrip("/").split("/")
+    if len(parts) >= 2 and webhook_url.startswith("https://discord.com/api/webhooks/"):
+        return "/".join(parts[:-1]) + "/****"
+    return "(configured)"
+
+
+def format_startup_summary(
+    *,
+    movies: list[str],
+    filters: ShowFilters,
+    webhook_url: str | None,
+    config_path: Path,
+    state_path: Path,
+    watch: bool,
+    interval: int,
+    strict_future: bool,
+    alert_on_restock: bool,
+    force: bool,
+    dry_run: bool,
+    mention: str | None,
+) -> str:
+    """Build a human-readable startup banner listing all active settings and filters."""
+    mode = f"watch (every {interval}s)" if watch else "single check"
+    config_status = "found" if config_path.is_file() else "not found"
+    lines = [
+        "=" * 64,
+        "Star Cineplex Ticket Notifier - Startup Settings & Filters",
+        "=" * 64,
+        f"Movies         : {', '.join(movies) if movies else '(none)'}",
+        f"Mode           : {mode}",
+        f"Webhook        : {'(dry-run)' if dry_run else _mask_webhook_url(webhook_url)}",
+        f"Config file    : {config_path} ({config_status})",
+        f"State file     : {state_path}",
+        f"Mention        : {mention or '(none)'}",
+        f"Strict future  : {strict_future}",
+        f"Alert restock  : {alert_on_restock}",
+        f"Force alerts   : {force}",
+        f"Dry run        : {dry_run}",
+        "Filters:",
+        f"  Dates        : {', '.join(filters.dates) if filters.dates else 'any (>= today)'}",
+        f"  Halls        : {', '.join(filters.halls) if filters.halls else 'any'}",
+        f"  Tiers        : {', '.join(filters.tiers) if filters.tiers else 'any'}",
+        f"  Venues       : {', '.join(filters.venues) if filters.venues else 'any'}",
+        f"  Formats      : {', '.join(filters.formats) if filters.formats else 'any'}",
+        f"  Min seats    : {filters.min_seats}",
+        "=" * 64,
+    ]
+    return "\n".join(lines)
+
+
+def validate_startup_settings(
+    client: StarCineplexClient,
+    *,
+    movies: list[str],
+    filters: ShowFilters,
+    webhook_url: str | None,
+    dry_run: bool,
+    watch: bool,
+    interval: int,
+    pre_errors: list[str] | None = None,
+    now: datetime | None = None,
+) -> list[str]:
+    """Verify all settings and filters against the Star Cineplex API.
+
+    Checks every setting and filter independently and returns ALL validation
+    errors together (including available API options), never stopping at the
+    first failure.
+    """
+    errors: list[str] = list(pre_errors or [])
+    now_bd = (now or datetime.now(DHAKA_TZ)).astimezone(DHAKA_TZ)
+    today_bd = now_bd.strftime("%Y-%m-%d")
+
+    # 1. Webhook URL check
+    if not dry_run:
+        if not webhook_url:
+            errors.append(
+                "Webhook: No Discord webhook URL configured. Set --webhook, "
+                "DISCORD_WEBHOOK_URL, or 'discord_webhook_url' in config.json (or pass --dry-run)."
+            )
+        elif not webhook_url.startswith("https://discord.com/api/webhooks/") or len(
+            webhook_url.rstrip("/").split("/")
+        ) < 7:
+            errors.append(
+                f"Webhook: Invalid Discord webhook URL '{_mask_webhook_url(webhook_url)}'. "
+                "Expected format: https://discord.com/api/webhooks/<id>/<token>"
+            )
+
+    # 2. Watch interval check
+    if watch and interval < 1:
+        errors.append(f"Interval: --interval={interval} must be >= 1 second.")
+
+    # 3. Fetch API catalog metadata once for validating all filters
+    venues_map = client.get_venues_map()
+    halls_map = client.get_halls_map()
+    on_sale_catalog = client.get_catalog_movies("on-sale")
+    coming_catalog = client.get_catalog_movies("coming-soon")
+    catalog_movies = on_sale_catalog + coming_catalog
+
+    available_venues = sorted({v for v in venues_map.values() if v})
+    available_halls = sorted(
+        {str(h.get("name") or "") for h in halls_map.values() if h.get("name")}
+    )
+    available_tiers = sorted(
+        {str(h.get("tier") or "") for h in halls_map.values() if h.get("tier")}
+    )
+    available_formats_set: set[str] = {
+        str(fmt)
+        for m in catalog_movies
+        for fmt in (m.get("formats") or [])
+        if fmt
+    }
+    on_sale_slugs = [str(m.get("slug")) for m in on_sale_catalog if m.get("slug")]
+    coming_slugs = [str(m.get("slug")) for m in coming_catalog if m.get("slug")]
+    catalog_slugs_text = (
+        f"On-sale: {', '.join(on_sale_slugs) or '(none)'} | "
+        f"Coming soon: {', '.join(coming_slugs) or '(none)'}"
+    )
+
+    # 4. Movies validation
+    resolved_movie_ids: list[str] = []
+    if not movies:
+        errors.append(
+            "Movies: No movies configured. Pass MOVIE arguments, set MOVIES env var, "
+            f"or set 'movies' in config.json. Available in API -> {catalog_slugs_text}"
+        )
+    else:
+        for entry in movies:
+            try:
+                slug = parse_movie_slug(entry)
+            except ValueError as exc:
+                errors.append(
+                    f"Movie '{entry}': {exc} Available in API -> {catalog_slugs_text}"
+                )
+                continue
+            try:
+                movie_data = client.get_movie(slug)
+            except StarCineplexError as exc:
+                errors.append(f"Movie '{slug}': Failed to verify against API ({exc}).")
+                continue
+            if not movie_data:
+                errors.append(
+                    f"Movie '{slug}': Not found in Star Cineplex catalog (404). "
+                    f"Available in API -> {catalog_slugs_text}"
+                )
+                continue
+            if movie_data.get("id"):
+                resolved_movie_ids.append(str(movie_data["id"]))
+            for fmt in movie_data.get("formats") or []:
+                if fmt:
+                    available_formats_set.add(str(fmt))
+
+    available_formats = sorted(available_formats_set)
+
+    # 5. Dates validation
+    if filters.dates:
+        scheduled_dates: set[str] = set()
+        for mid in resolved_movie_ids:
+            try:
+                for sh in client.get_shows(mid):
+                    st = str(sh.get("status") or "").strip().lower()
+                    d = str(sh.get("date") or "").strip()
+                    if d and st in BOOKABLE_SHOW_STATUSES:
+                        scheduled_dates.add(d)
+            except StarCineplexError:
+                pass
+        scheduled_note = (
+            f"Currently scheduled show dates for target movie(s): {', '.join(sorted(scheduled_dates))}"
+            if scheduled_dates
+            else f"Today in Asia/Dhaka is {today_bd}; use YYYY-MM-DD >= {today_bd}."
+        )
+        for date_val in filters.dates:
+            try:
+                parsed_date = datetime.strptime(date_val, "%Y-%m-%d").strftime("%Y-%m-%d")
+            except ValueError:
+                errors.append(
+                    f"Date '{date_val}': Invalid format (expected YYYY-MM-DD, e.g. {today_bd}). "
+                    f"{scheduled_note}"
+                )
+                continue
+            if parsed_date < today_bd:
+                errors.append(
+                    f"Date '{date_val}': Date is in the past (today is {today_bd}). "
+                    f"{scheduled_note}"
+                )
+
+    # 6. Venues validation
+    venue_ok = True
+    for venue_pat in filters.venues:
+        if available_venues and not any(
+            venue_pat.lower() in av.lower() for av in available_venues
+        ):
+            venue_ok = False
+            errors.append(
+                f"Venue '{venue_pat}': Did not match any branch in API. "
+                f"Available venues: {', '.join(available_venues)}"
+            )
+
+    # 7. Halls validation
+    hall_ok = True
+    for hall_pat in filters.halls:
+        if available_halls and not any(
+            hall_pat.lower() in ah.lower() for ah in available_halls
+        ):
+            hall_ok = False
+            errors.append(
+                f"Hall '{hall_pat}': Did not match any hall in API. "
+                f"Available halls: {', '.join(available_halls)}"
+            )
+
+    # 8. Tiers validation
+    tier_ok = True
+    for tier_pat in filters.tiers:
+        if available_tiers and not any(
+            tier_pat.lower() in at.lower() for at in available_tiers
+        ):
+            tier_ok = False
+            errors.append(
+                f"Tier '{tier_pat}': Did not match any hall tier in API. "
+                f"Available tiers: {', '.join(available_tiers)}"
+            )
+
+    # 9. Formats validation
+    for fmt_pat in filters.formats:
+        if available_formats and not any(
+            fmt_pat.lower() == af.lower() for af in available_formats
+        ):
+            errors.append(
+                f"Format '{fmt_pat}': Did not match any format in API. "
+                f"Available formats: {', '.join(available_formats)}"
+            )
+
+    # 10. Min seats & combined venue/hall/tier feasibility
+    if filters.min_seats < 1:
+        errors.append(f"Min seats: --min-seats={filters.min_seats} must be >= 1.")
+
+    if halls_map and venue_ok and hall_ok and tier_ok:
+        matching_halls = [
+            h
+            for h in halls_map.values()
+            if _matches_any(str(h.get("venue_name") or ""), filters.venues)
+            and _matches_any(str(h.get("name") or ""), filters.halls)
+            and _matches_any(str(h.get("tier") or ""), filters.tiers)
+        ]
+        if (filters.venues or filters.halls or filters.tiers) and not matching_halls:
+            candidate_halls = [
+                f"{h.get('venue_name')} -> {h.get('name')} [{h.get('tier')}]"
+                for h in halls_map.values()
+                if (not filters.venues or _matches_any(str(h.get("venue_name") or ""), filters.venues))
+            ]
+            errors.append(
+                f"Combined filters ({filters.describe()}): 0 halls match all criteria together. "
+                f"Matching options in API: {'; '.join(sorted(candidate_halls)[:15])}"
+            )
+        elif matching_halls and filters.min_seats >= 1:
+            max_cap = max(int(h.get("capacity") or 0) for h in matching_halls)
+            if max_cap > 0 and filters.min_seats > max_cap:
+                cap_list = sorted(
+                    {
+                        f"{h.get('name')} ({h.get('venue_name')}: {h.get('capacity')} seats)"
+                        for h in matching_halls
+                    }
+                )
+                errors.append(
+                    f"Min seats: --min-seats={filters.min_seats} exceeds max hall capacity "
+                    f"({max_cap} seats). Matching hall capacities: {'; '.join(cap_list)}"
+                )
+
+    return errors
+
+
+def main(
+    argv: list[str] | None = None,
+    client: StarCineplexClient | None = None,
+) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
@@ -1294,39 +1589,30 @@ def main(argv: list[str] | None = None) -> int:
         or _parse_csv_env(os.environ.get("MOVIES"))
         or list(cfg.get("movies") or [])
     )
-    if not movies:
-        logger.error(
-            "No movies configured. Pass movie URLs/slugs on the CLI, set MOVIES env var, "
-            "or provide a valid 'movies' list in '%s'.",
-            args.config,
-        )
-        return 2
-
     webhook_url = (
         args.webhook
         or os.environ.get("DISCORD_WEBHOOK_URL")
         or cfg.get("discord_webhook_url")
     )
-    if not args.dry_run and not webhook_url:
-        logger.error(
-            "No Discord webhook URL configured. Set --webhook, DISCORD_WEBHOOK_URL env var, "
-            "or 'discord_webhook_url' in '%s' (or use --dry-run).",
-            args.config,
-        )
-        return 2
 
-    min_seats_raw = args.min_seats
-    if min_seats_raw is None:
+    pre_errors: list[str] = []
+    min_seats: int
+    if args.min_seats is not None:
+        min_seats = args.min_seats
+    else:
         env_min = os.environ.get("MIN_SEATS")
         if env_min and env_min.strip():
             try:
-                min_seats_raw = int(env_min.strip())
+                min_seats = int(env_min.strip())
             except ValueError:
-                logger.warning("Invalid MIN_SEATS='%s'; defaulting to 1.", env_min)
-                min_seats_raw = 1
+                pre_errors.append(
+                    f"Min seats: MIN_SEATS='{env_min}' is not a valid integer."
+                )
+                min_seats = 1
+        elif "min_seats" in cfg:
+            min_seats = int(cfg["min_seats"])
         else:
-            min_seats_raw = int(cfg.get("min_seats") or 1)
-    min_seats = max(1, min_seats_raw)
+            min_seats = 1
 
     filters = ShowFilters(
         dates=(
@@ -1360,7 +1646,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.restock:
         alert_on_restock = True
     else:
-        env_restock = _parse_bool_env(os.environ.get("ALERT_ON_RESTOCK"))
+        env_restock_raw = os.environ.get("ALERT_ON_RESTOCK")
+        env_restock = _parse_bool_env(env_restock_raw)
+        if env_restock_raw and env_restock_raw.strip() and env_restock is None:
+            pre_errors.append(
+                f"Restock: ALERT_ON_RESTOCK='{env_restock_raw}' is invalid (expected true/false)."
+            )
         alert_on_restock = (
             env_restock if env_restock is not None else bool(cfg.get("restock", False))
         )
@@ -1372,20 +1663,53 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     interval = args.interval
-    if args.watch and interval < 5:
+    if args.watch and 1 <= interval < 5:
         logger.warning("Interval %ds is below minimum; clamping to 5s.", interval)
         interval = 5
 
-    if filters.is_active:
-        logger.info("Active show filters: %s", filters.describe())
+    summary = format_startup_summary(
+        movies=movies,
+        filters=filters,
+        webhook_url=webhook_url,
+        config_path=args.config,
+        state_path=args.state,
+        watch=args.watch,
+        interval=interval,
+        strict_future=args.strict_future,
+        alert_on_restock=alert_on_restock,
+        force=args.force,
+        dry_run=args.dry_run,
+        mention=mention,
+    )
+    print(summary, flush=True)
 
-    client = StarCineplexClient()
+    active_client = client or StarCineplexClient()
+    validation_errors = validate_startup_settings(
+        active_client,
+        movies=movies,
+        filters=filters,
+        webhook_url=webhook_url,
+        dry_run=args.dry_run,
+        watch=args.watch,
+        interval=interval,
+        pre_errors=pre_errors,
+    )
+    if validation_errors:
+        logger.error(
+            "Startup validation failed with %d error(s):", len(validation_errors)
+        )
+        for idx, err in enumerate(validation_errors, start=1):
+            logger.error("  [%d/%d] %s", idx, len(validation_errors), err)
+        return 2
+
+    logger.info("Startup validation passed: all settings and filters verified.")
+
     state = NotificationState(args.state)
 
     while True:
         try:
             run_check_cycle(
-                client,
+                active_client,
                 movies,
                 webhook_url,
                 state,
