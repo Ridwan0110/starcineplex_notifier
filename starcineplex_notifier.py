@@ -57,6 +57,49 @@ class ShowInfo:
     sales_channel: str
     cutoff_minutes: int
     is_bookable_now: bool
+    hall_id: str = ""
+    hall_name: str = ""
+    hall_tier: str = ""
+    seat_url: str = ""
+
+
+@dataclass(frozen=True)
+class ShowFilters:
+    """Optional filters restricting which showtimes count as available."""
+
+    dates: tuple[str, ...] = ()
+    halls: tuple[str, ...] = ()
+    tiers: tuple[str, ...] = ()
+    venues: tuple[str, ...] = ()
+    formats: tuple[str, ...] = ()
+    min_seats: int = 1
+
+    @property
+    def is_active(self) -> bool:
+        return bool(
+            self.dates
+            or self.halls
+            or self.tiers
+            or self.venues
+            or self.formats
+            or self.min_seats > 1
+        )
+
+    def describe(self) -> str:
+        parts: list[str] = []
+        if self.dates:
+            parts.append(f"dates={','.join(self.dates)}")
+        if self.halls:
+            parts.append(f"halls={','.join(self.halls)}")
+        if self.tiers:
+            parts.append(f"tiers={','.join(self.tiers)}")
+        if self.venues:
+            parts.append(f"venues={','.join(self.venues)}")
+        if self.formats:
+            parts.append(f"formats={','.join(self.formats)}")
+        if self.min_seats > 1:
+            parts.append(f"min_seats>={self.min_seats}")
+        return ", ".join(parts)
 
 
 @dataclass
@@ -166,6 +209,7 @@ class StarCineplexClient:
         self.api_base_url = api_base_url.rstrip("/")
         self.session = session or _build_session(timeout=timeout)
         self._venues_cache: dict[str, str] | None = None
+        self._halls_cache: dict[str, dict[str, str]] | None = None
         self._listing_ids_cache: set[str] | None = None
 
     def _get_json(self, path: str, allow_404: bool = False) -> Any:
@@ -228,9 +272,32 @@ class StarCineplexClient:
         self._venues_cache = mapping
         return mapping
 
+    def get_halls_map(self, refresh: bool = False) -> dict[str, dict[str, str]]:
+        """Fetch hall names and tiers (e.g. 'Hall 6 (Atmos)', 'Atmos') keyed by hall UUID."""
+        if self._halls_cache is not None and not refresh:
+            return self._halls_cache
+        try:
+            halls = self._get_json("/catalog/api/halls")
+        except StarCineplexError as exc:
+            logger.warning("Could not fetch hall metadata (%s); hall filtering limited.", exc)
+            return {}
+
+        mapping: dict[str, dict[str, str]] = {}
+        if isinstance(halls, list):
+            for hall in halls:
+                hid = hall.get("id")
+                if not hid:
+                    continue
+                name = _extract_localized(hall.get("name"), hid)
+                tier = str(hall.get("tier") or "")
+                mapping[hid] = {"name": name, "tier": tier}
+        self._halls_cache = mapping
+        return mapping
+
     def clear_cycle_caches(self) -> None:
         """Reset per-poll caches between monitoring iterations."""
         self._venues_cache = None
+        self._halls_cache = None
         self._listing_ids_cache = None
 
 
@@ -256,13 +323,24 @@ def _parse_show_datetime(date_str: str, time_str: str) -> datetime | None:
     return None
 
 
+def _matches_any(value: str, patterns: tuple[str, ...]) -> bool:
+    if not patterns:
+        return True
+    lowered = value.lower()
+    return any(p.lower() in lowered for p in patterns)
+
+
 def _is_bookable_show(
     show: dict[str, Any],
     today_bd: str,
     now_bd: datetime,
     venues_map: dict[str, str],
+    halls_map: dict[str, dict[str, str]],
+    filters: ShowFilters | None = None,
 ) -> tuple[bool, ShowInfo | None]:
-    """Check whether a raw show record represents a valid online-sellable show."""
+    """Check whether a raw show record is online-sellable and matches optional filters."""
+    active_filters = filters or ShowFilters()
+
     status = str(show.get("status") or "").strip()
     if status.lower() not in BOOKABLE_SHOW_STATUSES:
         return False, None
@@ -274,11 +352,13 @@ def _is_bookable_show(
         return False, None
 
     available_seats = int(show.get("availableSeats") or 0)
-    if available_seats <= 0:
+    if available_seats <= 0 or available_seats < max(1, active_filters.min_seats):
         return False, None
 
     date_str = str(show.get("date") or "").strip()
     if not date_str or date_str < today_bd:
+        return False, None
+    if active_filters.dates and date_str not in active_filters.dates:
         return False, None
 
     time_str = str(show.get("time") or "").strip()
@@ -294,12 +374,31 @@ def _is_bookable_show(
 
     venue_id = str(show.get("venueId") or "")
     venue_name = venues_map.get(venue_id, venue_id or "Unknown Branch")
+    if not _matches_any(venue_name, active_filters.venues):
+        return False, None
+
+    hall_id = str(show.get("hallId") or "")
+    hall_meta = halls_map.get(hall_id, {})
+    hall_name = hall_meta.get("name") or hall_id
+    hall_tier = hall_meta.get("tier") or ""
+    if not _matches_any(hall_name, active_filters.halls):
+        return False, None
+    if not _matches_any(hall_tier, active_filters.tiers):
+        return False, None
+
+    show_format = str(show.get("format") or "2D")
+    if active_filters.formats and not any(
+        f.lower() == show_format.lower() for f in active_filters.formats
+    ):
+        return False, None
+
+    show_id = str(show.get("id") or "")
     info = ShowInfo(
-        show_id=str(show.get("id") or ""),
+        show_id=show_id,
         date=date_str,
         time=time_str,
         status=status,
-        format=str(show.get("format") or "2D"),
+        format=show_format,
         venue_id=venue_id,
         venue_name=venue_name,
         available_seats=available_seats,
@@ -307,6 +406,10 @@ def _is_bookable_show(
         sales_channel=channel or "Both",
         cutoff_minutes=cutoff,
         is_bookable_now=is_bookable_now,
+        hall_id=hall_id,
+        hall_name=hall_name,
+        hall_tier=hall_tier,
+        seat_url=f"{SITE_BASE_URL}/shows/{show_id}/seats" if show_id else "",
     )
     return True, info
 
@@ -316,6 +419,7 @@ def evaluate_movie_availability(
     url_or_slug: str,
     *,
     strict_future: bool = False,
+    filters: ShowFilters | None = None,
     now: datetime | None = None,
 ) -> MovieAvailability:
     """Evaluate whether a Star Cineplex movie is currently open for ticket purchase.
@@ -326,9 +430,9 @@ def evaluate_movie_availability(
     3. Movie ID appears in ``/inventory/api/shows/listing-movie-ids`` ``onSaleMovieIds``.
     4. Inventory has >= 1 show on or after today (BD time) with status in
        ``{Selling, Published, Scheduled}``, online-enabled sales channel, and
-       ``availableSeats > 0`` (avoiding false positives from old ``Cancelled``
-       shows on upcoming titles).
+       ``availableSeats > 0`` matching any configured ``ShowFilters``.
     """
+    active_filters = filters or ShowFilters()
     slug = parse_movie_slug(url_or_slug)
     movie_url = f"{SITE_BASE_URL}/movies/{slug}"
     now_bd = (now or datetime.now(DHAKA_TZ)).astimezone(DHAKA_TZ)
@@ -376,6 +480,7 @@ def evaluate_movie_availability(
 
     shows_raw = client.get_shows(movie_id) if movie_id else []
     venues_map = client.get_venues_map()
+    halls_map = client.get_halls_map()
 
     active_shows_count = 0
     today_or_future_shows: list[ShowInfo] = []
@@ -383,7 +488,9 @@ def evaluate_movie_availability(
         status = str(raw_show.get("status") or "").strip().lower()
         if status in BOOKABLE_SHOW_STATUSES:
             active_shows_count += 1
-        ok, info = _is_bookable_show(raw_show, today_bd, now_bd, venues_map)
+        ok, info = _is_bookable_show(
+            raw_show, today_bd, now_bd, venues_map, halls_map, active_filters
+        )
         if ok and info is not None:
             today_or_future_shows.append(info)
 
@@ -391,11 +498,11 @@ def evaluate_movie_availability(
     relevant_shows = future_bookable if strict_future else today_or_future_shows
 
     shows_by_branch: dict[str, list[ShowInfo]] = {}
-    for s in sorted(today_or_future_shows, key=lambda x: (x.date, x.time, x.venue_name)):
+    for s in sorted(relevant_shows, key=lambda x: (x.date, x.time, x.venue_name, x.hall_name)):
         shows_by_branch.setdefault(s.venue_name, []).append(s)
 
-    available_dates = sorted({s.date for s in today_or_future_shows})
-    available_seats_total = sum(s.available_seats for s in today_or_future_shows)
+    available_dates = sorted({s.date for s in relevant_shows})
+    available_seats_total = sum(s.available_seats for s in relevant_shows)
 
     # Determine availability and clear human-readable reason.
     if is_archived:
@@ -414,15 +521,18 @@ def evaluate_movie_availability(
         is_available = False
         if strict_future and today_or_future_shows:
             reason = "Only today's past/cutoff-closed shows remain; no future bookable shows."
+        elif active_filters.is_active:
+            reason = f"On sale, but 0 show(s) match filters ({active_filters.describe()})."
         else:
             reason = "No active online-bookable shows with available seats for today or later."
     else:
         is_available = True
         show_count = len(relevant_shows)
         branch_count = len(shows_by_branch)
+        filter_note = f" [filtered: {active_filters.describe()}]" if active_filters.is_active else ""
         reason = (
             f"On sale with {show_count} show(s) across {branch_count} branch(es) "
-            f"({available_seats_total} seats)."
+            f"({available_seats_total} seats){filter_note}."
         )
 
     return MovieAvailability(
@@ -452,27 +562,81 @@ def evaluate_movie_availability(
     )
 
 
-def build_discord_payload(availability: MovieAvailability) -> dict[str, Any]:
-    """Format a rich Discord Webhook embed payload for an available movie."""
+def _format_alert_tag(trigger_kind: str, dates: list[str]) -> str:
+    """Format a leading single-word-tag bracket prefix such as '[NEW 20-12]' or '[RESTOCK 20-12]'."""
+    kind = (trigger_kind or "NEW").strip().upper()
+    formatted_dates: list[str] = []
+    for raw in dates:
+        parts = raw.strip().split("-")
+        if len(parts) == 3:
+            dd_mm = f"{parts[2]}-{parts[1]}"
+        else:
+            dd_mm = raw.strip()
+        if dd_mm and dd_mm not in formatted_dates:
+            formatted_dates.append(dd_mm)
+    if formatted_dates:
+        return f"[{kind} {','.join(formatted_dates[:3])}]"
+    return f"[{kind}]"
+
+
+def build_discord_payload(
+    availability: MovieAvailability,
+    *,
+    new_shows: list[ShowInfo] | None = None,
+    mention: str | None = None,
+    trigger_kind: str = "NEW",
+) -> dict[str, Any]:
+    """Format a rich Discord Webhook embed payload with direct seat-map links."""
+    shows_to_display = (
+        list(new_shows)
+        if new_shows is not None
+        else [s for shows in availability.shows_by_branch.values() for s in shows]
+    )
+    shows_to_display.sort(key=lambda x: (x.date, x.time, x.venue_name, x.hall_name))
+
+    grouped: dict[tuple[str, str], list[ShowInfo]] = {}
+    for s in shows_to_display:
+        grouped.setdefault((s.venue_name, s.date), []).append(s)
+
     branch_lines: list[str] = []
-    for branch, shows in list(availability.shows_by_branch.items())[:6]:
-        times = ", ".join(f"{s.time} ({s.format})" for s in shows[:4])
-        extra = f" +{len(shows) - 4} more" if len(shows) > 4 else ""
-        branch_lines.append(f"**{branch}**: {times}{extra}")
-    if len(availability.shows_by_branch) > 6:
+    for (branch, date_str), shows in list(grouped.items())[:5]:
+        branch_lines.append(f"**{branch}** ({date_str})")
+        for s in shows[:4]:
+            hall_part = f" · {s.hall_name}" if s.hall_name else ""
+            if s.hall_tier and s.hall_tier.lower() not in s.hall_name.lower():
+                hall_part += f" [{s.hall_tier}]"
+            seats_part = (
+                f"{s.available_seats}/{s.total_seats}"
+                if s.total_seats
+                else str(s.available_seats)
+            )
+            label = f"{s.time} ({s.format}{hall_part} · {seats_part} seats)"
+            if s.seat_url:
+                branch_lines.append(f"• [{label}]({s.seat_url})")
+            else:
+                branch_lines.append(f"• {label}")
+        if len(shows) > 4:
+            branch_lines.append(f"• *+{len(shows) - 4} more show(s)*")
+    if len(grouped) > 5:
         branch_lines.append(
-            f"*...and {len(availability.shows_by_branch) - 6} more branch(es)*"
+            f"*...and {len(grouped) - 5} more branch/date group(s)*"
         )
 
-    dates_text = (
-        ", ".join(availability.available_dates[:5])
-        if availability.available_dates
-        else "Check website"
-    )
-    if len(availability.available_dates) > 5:
-        dates_text += f" (+{len(availability.available_dates) - 5} more)"
+    display_dates = sorted({s.date for s in shows_to_display}) or availability.available_dates
+    dates_text = ", ".join(display_dates[:5]) if display_dates else "Check website"
+    if len(display_dates) > 5:
+        dates_text += f" (+{len(display_dates) - 5} more)"
 
-    formats_text = ", ".join(availability.formats) if availability.formats else "2D"
+    formats_text = (
+        ", ".join(sorted({s.format for s in shows_to_display}))
+        or (", ".join(availability.formats) if availability.formats else "2D")
+    )
+    seats_total = (
+        sum(s.available_seats for s in shows_to_display)
+        if shows_to_display
+        else availability.available_seats_total
+    )
+
     title_display = availability.title_en
     if availability.title_bn and availability.title_bn != availability.title_en:
         title_display = f"{availability.title_en} ({availability.title_bn})"
@@ -480,13 +644,13 @@ def build_discord_payload(availability: MovieAvailability) -> dict[str, Any]:
     fields: list[dict[str, Any]] = [
         {"name": "Formats", "value": formats_text, "inline": True},
         {
-            "name": "Active Shows",
-            "value": str(availability.today_or_future_shows_count),
+            "name": "Matching Shows",
+            "value": str(len(shows_to_display) or availability.today_or_future_shows_count),
             "inline": True,
         },
         {
             "name": "Available Seats",
-            "value": f"{availability.available_seats_total:,}",
+            "value": f"{seats_total:,}",
             "inline": True,
         },
         {"name": "Show Dates", "value": dates_text, "inline": False},
@@ -495,15 +659,28 @@ def build_discord_payload(availability: MovieAvailability) -> dict[str, Any]:
     if branch_lines:
         schedule_value = "\n".join(branch_lines)
         if len(schedule_value) > 1000:
-            schedule_value = schedule_value[:997] + "..."
+            # Trim line-by-line so markdown links don't break mid-URL
+            trimmed: list[str] = []
+            running = 0
+            for line in branch_lines:
+                if running + len(line) + 1 > 980:
+                    trimmed.append("*...more shows on website*")
+                    break
+                trimmed.append(line)
+                running += len(line) + 1
+            schedule_value = "\n".join(trimmed)
         fields.append(
-            {"name": "Branches & Showtimes", "value": schedule_value, "inline": False}
+            {
+                "name": "Showtimes (Click to Select Seats)",
+                "value": schedule_value,
+                "inline": False,
+            }
         )
 
     fields.append(
         {
-            "name": "Purchase Link",
-            "value": f"[Buy Tickets on Star Cineplex]({availability.url})",
+            "name": "Movie Page",
+            "value": f"[View All Showtimes on Star Cineplex]({availability.url})",
             "inline": False,
         }
     )
@@ -512,7 +689,7 @@ def build_discord_payload(availability: MovieAvailability) -> dict[str, Any]:
         "title": f"Tickets Available: {title_display}",
         "url": availability.url,
         "description": (
-            f"**{availability.title_en}** is now open for ticket purchase at Star Cineplex!"
+            f"**{availability.title_en}** has ticketed showtimes open on **{dates_text}**!"
         ),
         "color": 0x7F3E98,  # Star Cineplex brand purple
         "fields": fields,
@@ -522,9 +699,13 @@ def build_discord_payload(availability: MovieAvailability) -> dict[str, Any]:
     if availability.poster_url:
         embed["thumbnail"] = {"url": availability.poster_url}
 
+    alert_tag = _format_alert_tag(trigger_kind, display_dates)
+    mention_part = f"{mention.strip()} " if mention and mention.strip() else ""
     return {
         "username": "Star Cineplex Notifier",
-        "content": f"🎟️ **{availability.title_en}** tickets are now live! {availability.url}",
+        "content": (
+            f"{alert_tag} {mention_part}🎟️ **{availability.title_en}** tickets are live ({dates_text})! {availability.url}"
+        ),
         "embeds": [embed],
     }
 
@@ -533,13 +714,22 @@ def send_discord_alert(
     webhook_url: str,
     availability: MovieAvailability,
     session: requests.Session | None = None,
+    *,
+    new_shows: list[ShowInfo] | None = None,
+    mention: str | None = None,
+    trigger_kind: str = "NEW",
 ) -> None:
     """Send a Discord webhook notification, handling Discord rate limits."""
     if not webhook_url or not webhook_url.startswith("https://discord.com/api/webhooks/"):
         raise ValueError("Invalid Discord webhook URL.")
 
     http = session or requests.Session()
-    payload = build_discord_payload(availability)
+    payload = build_discord_payload(
+        availability,
+        new_shows=new_shows,
+        mention=mention,
+        trigger_kind=trigger_kind,
+    )
 
     for attempt in range(3):
         resp = http.post(webhook_url, json=payload, timeout=15)
@@ -595,17 +785,99 @@ class NotificationState:
     def was_notified(self, slug: str) -> bool:
         return slug in self._data["notified"]
 
-    def mark_notified(self, availability: MovieAvailability) -> None:
+    def get_notified_show_ids(self, slug: str) -> set[str]:
+        entry = self._data["notified"].get(slug)
+        if not isinstance(entry, dict):
+            return set()
+        raw_ids = entry.get("show_ids")
+        if not isinstance(raw_ids, list):
+            return set()
+        return {str(sid) for sid in raw_ids if sid}
+
+    def get_seen_show_ids(self, slug: str) -> set[str]:
+        entry = self._data["notified"].get(slug)
+        if not isinstance(entry, dict):
+            return set()
+        seen = entry.get("seen_show_ids")
+        if isinstance(seen, list):
+            return {str(sid) for sid in seen if sid}
+        return self.get_notified_show_ids(slug)
+
+    def get_notified_dates(self, slug: str) -> set[str]:
+        entry = self._data["notified"].get(slug)
+        if not isinstance(entry, dict):
+            return set()
+        raw_dates = entry.get("dates")
+        if not isinstance(raw_dates, list):
+            return set()
+        return {str(d) for d in raw_dates if d}
+
+    def mark_notified(
+        self,
+        availability: MovieAvailability,
+        shows: list[ShowInfo] | None = None,
+    ) -> None:
+        existing = self._data["notified"].get(availability.slug)
+        prev_ids = (
+            set(existing.get("show_ids") or []) if isinstance(existing, dict) else set()
+        )
+        prev_seen = (
+            set(existing.get("seen_show_ids") or prev_ids)
+            if isinstance(existing, dict)
+            else set()
+        )
+        prev_dates = (
+            set(existing.get("dates") or []) if isinstance(existing, dict) else set()
+        )
+
+        added_shows = (
+            shows
+            if shows is not None
+            else [s for branch_shows in availability.shows_by_branch.values() for s in branch_shows]
+        )
+        added_ids = {s.show_id for s in added_shows if s.show_id}
+        merged_ids = sorted(prev_ids | added_ids)
+        merged_seen = sorted(prev_seen | added_ids)
+        merged_dates = sorted(
+            prev_dates
+            | ({s.date for s in added_shows if s.date} or set(availability.available_dates))
+        )
+
         self._data["notified"][availability.slug] = {
             "movie_id": availability.movie_id,
             "title": availability.title_en,
             "notified_at_utc": datetime.now(timezone.utc).isoformat(),
+            "dates": merged_dates,
+            "show_ids": merged_ids,
+            "seen_show_ids": merged_seen,
         }
         self.save()
 
+    def prune_unavailable_shows(self, slug: str, active_show_ids: set[str]) -> None:
+        """Remove sold-out/disappeared show IDs from active list while preserving seen_show_ids."""
+        entry = self._data["notified"].get(slug)
+        if not isinstance(entry, dict):
+            return
+        raw_ids = entry.get("show_ids")
+        if not isinstance(raw_ids, list):
+            entry["show_ids"] = []
+            self.save()
+            return
+        if "seen_show_ids" not in entry:
+            entry["seen_show_ids"] = list(raw_ids)
+        kept = [sid for sid in raw_ids if sid in active_show_ids]
+        if len(kept) != len(raw_ids):
+            entry["show_ids"] = kept
+            self.save()
+
     def clear_if_unavailable(self, slug: str) -> None:
-        if slug in self._data["notified"]:
-            del self._data["notified"][slug]
+        entry = self._data["notified"].get(slug)
+        if not isinstance(entry, dict):
+            return
+        if "seen_show_ids" not in entry:
+            entry["seen_show_ids"] = list(entry.get("show_ids") or [])
+        if entry.get("show_ids"):
+            entry["show_ids"] = []
             self.save()
 
 
@@ -645,39 +917,86 @@ def load_config(config_path: Path) -> dict[str, Any]:
         return {}
 
     sanitized: dict[str, Any] = {}
-    if "movies" in parsed:
-        raw_movies = parsed["movies"]
-        if isinstance(raw_movies, list):
-            sanitized["movies"] = [
-                m.strip() for m in raw_movies if isinstance(m, str) and m.strip()
-            ]
-            if len(sanitized["movies"]) != len(raw_movies):
+    for list_key in ("movies", "dates", "halls", "tiers", "venues", "formats"):
+        if list_key not in parsed:
+            continue
+        raw_val = parsed[list_key]
+        if isinstance(raw_val, list):
+            cleaned = [x.strip() for x in raw_val if isinstance(x, str) and x.strip()]
+            sanitized[list_key] = cleaned
+            if len(cleaned) != len(raw_val):
                 logger.warning(
-                    "Ignored non-string or empty movie entries in '%s'.", config_path
+                    "Ignored non-string or empty entries in '%s' of '%s'.",
+                    list_key,
+                    config_path,
                 )
         else:
             logger.warning(
-                "Invalid 'movies' field in '%s' (expected list); ignoring it.",
+                "Invalid '%s' field in '%s' (expected list); ignoring it.",
+                list_key,
                 config_path,
             )
 
-    if "discord_webhook_url" in parsed:
-        raw_webhook = parsed["discord_webhook_url"]
-        if isinstance(raw_webhook, str) and raw_webhook.strip():
-            sanitized["discord_webhook_url"] = raw_webhook.strip()
+    for str_key in ("discord_webhook_url", "mention"):
+        if str_key not in parsed:
+            continue
+        raw_str = parsed[str_key]
+        if isinstance(raw_str, str) and raw_str.strip():
+            sanitized[str_key] = raw_str.strip()
         else:
             logger.warning(
-                "Invalid 'discord_webhook_url' in '%s' (expected non-empty string); ignoring it.",
+                "Invalid '%s' in '%s' (expected non-empty string); ignoring it.",
+                str_key,
+                config_path,
+            )
+
+    if "min_seats" in parsed:
+        raw_min = parsed["min_seats"]
+        if isinstance(raw_min, int) and not isinstance(raw_min, bool) and raw_min >= 1:
+            sanitized["min_seats"] = raw_min
+        else:
+            logger.warning(
+                "Invalid 'min_seats' in '%s' (expected integer >= 1); ignoring it.",
+                config_path,
+            )
+
+    if "restock" in parsed:
+        raw_restock = parsed["restock"]
+        if isinstance(raw_restock, bool):
+            sanitized["restock"] = raw_restock
+        else:
+            logger.warning(
+                "Invalid 'restock' in '%s' (expected boolean); ignoring it.",
                 config_path,
             )
 
     return sanitized
 
 
-def _parse_movies_env(value: str | None) -> list[str]:
+def _parse_csv_env(value: str | None) -> list[str]:
     if not value:
         return []
     return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def _parse_bool_env(value: str | None) -> bool | None:
+    if value is None or not value.strip():
+        return None
+    lowered = value.strip().lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def _flatten_csv_args(values: list[str] | None) -> tuple[str, ...]:
+    if not values:
+        return ()
+    items: list[str] = []
+    for v in values:
+        items.extend(part.strip() for part in v.split(",") if part.strip())
+    return tuple(items)
 
 
 def run_check_cycle(
@@ -689,34 +1008,82 @@ def run_check_cycle(
     dry_run: bool = False,
     force: bool = False,
     strict_future: bool = False,
+    filters: ShowFilters | None = None,
+    alert_on_restock: bool = False,
+    mention: str | None = None,
 ) -> list[MovieAvailability]:
-    """Check all configured movies once and send Discord alerts for newly available ones."""
+    """Check all configured movies once and send Discord alerts for newly available shows."""
     client.clear_cycle_caches()
     results: list[MovieAvailability] = []
 
     for entry in movies:
         result = evaluate_movie_availability(
-            client, entry, strict_future=strict_future
+            client,
+            entry,
+            strict_future=strict_future,
+            filters=filters,
         )
         results.append(result)
         status_label = "AVAILABLE" if result.is_available else "UNAVAILABLE"
         logger.info("[%s] %s (%s): %s", status_label, result.title_en, result.slug, result.reason)
 
+        matching_shows = [
+            s for branch_shows in result.shows_by_branch.values() for s in branch_shows
+        ]
+        matching_show_ids = {s.show_id for s in matching_shows if s.show_id}
+
         if result.is_available:
-            if not force and state.was_notified(result.slug):
-                logger.info("Skipping alert for '%s' (already notified).", result.slug)
+            if alert_on_restock:
+                state.prune_unavailable_shows(result.slug, matching_show_ids)
+
+            known_ids = state.get_notified_show_ids(result.slug)
+            seen_ids = state.get_seen_show_ids(result.slug)
+            new_shows = (
+                matching_shows
+                if force or not known_ids
+                else [s for s in matching_shows if s.show_id not in known_ids]
+            )
+
+            if not new_shows:
+                logger.info(
+                    "Skipping alert for '%s' (all %d matching show(s) already notified).",
+                    result.slug,
+                    len(matching_shows),
+                )
                 continue
+
+            if force and known_ids and all(s.show_id in known_ids for s in new_shows):
+                trigger_kind = "FORCED"
+            elif any(s.show_id not in seen_ids for s in new_shows):
+                trigger_kind = "NEW"
+            else:
+                trigger_kind = "RESTOCK"
+
+            alert_dates = sorted({s.date for s in new_shows if s.date}) or result.available_dates
+            alert_tag = _format_alert_tag(trigger_kind, alert_dates)
+
             if dry_run:
-                logger.info("[DRY RUN] Would send Discord alert for '%s'.", result.slug)
+                logger.info(
+                    "[DRY RUN] %s Would send Discord alert for '%s' (%d show(s)).",
+                    alert_tag,
+                    result.slug,
+                    len(new_shows),
+                )
                 continue
             if not webhook_url:
                 raise StarCineplexError(
                     "Movie is available but no Discord webhook URL is configured."
                 )
-            send_discord_alert(webhook_url, result, session=client.session)
-            state.mark_notified(result)
-        else:
-            # Reset state if a movie later drops off sale so future re-releases notify again.
+            send_discord_alert(
+                webhook_url,
+                result,
+                session=client.session,
+                new_shows=new_shows,
+                mention=mention,
+                trigger_kind=trigger_kind,
+            )
+            state.mark_notified(result, new_shows)
+        elif alert_on_restock:
             state.clear_if_unavailable(result.slug)
 
     return results
@@ -727,21 +1094,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "Examples:\n"
         "  Check once using config.json:\n"
         "    python starcineplex_notifier.py\n\n"
-        "  Dry-run specific movies without sending Discord alerts (works without config.json):\n"
+        "  Target Dec 20 Hall 6 (Atmos) for Avengers: Doomsday with 20s polling:\n"
+        "    python starcineplex_notifier.py avengers-doomsday \\\n"
+        "      --date 2026-12-20 --hall \"Hall 6\" --min-seats 2 --watch --interval 20\n\n"
+        "  Target any Dolby Atmos hall on Dec 20 and ping @everyone on Discord:\n"
+        "    python starcineplex_notifier.py avengers-doomsday \\\n"
+        "      --date 2026-12-20 --tier Atmos --mention \"@everyone\" --watch --interval 20\n\n"
+        "  Dry-run specific movies without config.json:\n"
         "    python starcineplex_notifier.py --dry-run dune-part-three avengers-doomsday\n\n"
-        "  Watch continuously every 5 minutes using environment variables:\n"
-        "    MOVIES=avengers-doomsday DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/... \\\n"
-        "      python starcineplex_notifier.py --watch --interval 300\n\n"
         "Environment Variables:\n"
         "  DISCORD_WEBHOOK_URL  Discord webhook URL (used if --webhook is not set)\n"
-        "  MOVIES               Comma-separated movie URLs or slugs (used if positional movies are not set)\n"
-        "  STATE_FILE           Default path for notification state JSON (used if --state is not set)\n"
+        "  MOVIES               Comma-separated movie URLs or slugs\n"
+        "  TARGET_DATES         Comma-separated dates in YYYY-MM-DD format\n"
+        "  TARGET_HALLS         Comma-separated hall name substrings (e.g. 'Hall 6')\n"
+        "  TARGET_TIERS         Comma-separated hall tiers (e.g. 'Atmos,VIP')\n"
+        "  TARGET_VENUES        Comma-separated branch substrings (e.g. 'Bashundhara')\n"
+        "  TARGET_FORMATS       Comma-separated formats (e.g. '3D,2D')\n"
+        "  MIN_SEATS            Minimum available seats per matching show (default: 1)\n"
+        "  ALERT_ON_RESTOCK     Set 'true' to re-alert if a sold-out show frees seats\n"
+        "  DISCORD_MENTION      Optional Discord mention prefix (e.g. '@everyone')\n"
+        "  STATE_FILE           Default path for notification state JSON\n"
     )
     parser = argparse.ArgumentParser(
         prog="starcineplex_notifier.py",
         description=(
             "Monitor Star Cineplex movie ticket availability via public catalog/inventory APIs "
-            "and send a Discord Webhook embed when tickets go on sale."
+            "and send a Discord Webhook embed with direct seat-map links when matching shows go live."
         ),
         epilog=epilog,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -762,9 +1140,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_CONFIG_PATH,
         metavar="PATH",
         help=(
-            "Path to JSON configuration file containing 'movies' and 'discord_webhook_url'. "
-            "Missing or invalid config files are logged and skipped gracefully "
-            f"(default: {DEFAULT_CONFIG_PATH})."
+            "Path to JSON configuration file. Missing or invalid config files "
+            f"are logged and skipped gracefully (default: {DEFAULT_CONFIG_PATH})."
         ),
     )
     parser.add_argument(
@@ -773,7 +1150,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=Path(os.environ.get("STATE_FILE") or DEFAULT_STATE_PATH),
         metavar="PATH",
         help=(
-            "Path to the JSON file tracking already-notified movies to prevent duplicate alerts "
+            "Path to the JSON file tracking already-notified show IDs/dates "
             f"(default: STATE_FILE env var or {DEFAULT_STATE_PATH})."
         ),
     )
@@ -787,6 +1164,84 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--date",
+        action="append",
+        dest="dates",
+        metavar="YYYY-MM-DD",
+        help=(
+            "Only alert for shows on this date (repeatable or comma-separated). "
+            "Overrides TARGET_DATES env var and config.json 'dates'."
+        ),
+    )
+    parser.add_argument(
+        "--hall",
+        action="append",
+        dest="halls",
+        metavar="NAME",
+        help=(
+            "Only alert for halls matching this substring (case-insensitive, e.g. 'Hall 6'). "
+            "Repeatable or comma-separated. Overrides TARGET_HALLS and config.json 'halls'."
+        ),
+    )
+    parser.add_argument(
+        "--tier",
+        action="append",
+        dest="tiers",
+        metavar="TIER",
+        help=(
+            "Only alert for hall tiers matching this substring (e.g. 'Atmos', 'VIP', 'Premium'). "
+            "Repeatable or comma-separated. Overrides TARGET_TIERS and config.json 'tiers'."
+        ),
+    )
+    parser.add_argument(
+        "--venue",
+        action="append",
+        dest="venues",
+        metavar="BRANCH",
+        help=(
+            "Only alert for branch names matching this substring (e.g. 'Bashundhara'). "
+            "Repeatable or comma-separated. Overrides TARGET_VENUES and config.json 'venues'."
+        ),
+    )
+    parser.add_argument(
+        "--format",
+        action="append",
+        dest="formats",
+        metavar="FMT",
+        help=(
+            "Only alert for show formats matching this value (e.g. '3D', '2D'). "
+            "Repeatable or comma-separated. Overrides TARGET_FORMATS and config.json 'formats'."
+        ),
+    )
+    parser.add_argument(
+        "--min-seats",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Minimum available seats required per matching show (default: MIN_SEATS env, "
+            "config.json 'min_seats', or 1)."
+        ),
+    )
+    parser.add_argument(
+        "--restock",
+        action="store_true",
+        default=None,
+        help=(
+            "Re-alert if a previously notified show drops below --min-seats and later frees up seats. "
+            "Overrides ALERT_ON_RESTOCK env and config.json 'restock'."
+        ),
+    )
+    parser.add_argument(
+        "--mention",
+        default=None,
+        metavar="TEXT",
+        help=(
+            "Optional text prepended to Discord alert messages for push notifications "
+            "(e.g. '@everyone' or '<@USER_ID>'). Overrides DISCORD_MENTION and config.json 'mention'."
+        ),
+    )
+    parser.add_argument(
         "--watch",
         action="store_true",
         help="Run continuously in a loop, polling every --interval seconds instead of exiting after one check.",
@@ -796,7 +1251,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=300,
         metavar="SECONDS",
-        help="Polling interval in seconds when --watch is enabled. Minimum enforced is 10s (default: 300).",
+        help="Polling interval in seconds when --watch is enabled. Minimum enforced is 5s (default: 300).",
     )
     parser.add_argument(
         "--strict-future",
@@ -809,7 +1264,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Send a Discord alert even if the movie slug is already recorded in the state file.",
+        help="Send a Discord alert even if all matching shows were already recorded in the state file.",
     )
     parser.add_argument(
         "--dry-run",
@@ -836,7 +1291,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config(args.config)
     movies: list[str] = (
         args.movies
-        or _parse_movies_env(os.environ.get("MOVIES"))
+        or _parse_csv_env(os.environ.get("MOVIES"))
         or list(cfg.get("movies") or [])
     )
     if not movies:
@@ -860,10 +1315,69 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    min_seats_raw = args.min_seats
+    if min_seats_raw is None:
+        env_min = os.environ.get("MIN_SEATS")
+        if env_min and env_min.strip():
+            try:
+                min_seats_raw = int(env_min.strip())
+            except ValueError:
+                logger.warning("Invalid MIN_SEATS='%s'; defaulting to 1.", env_min)
+                min_seats_raw = 1
+        else:
+            min_seats_raw = int(cfg.get("min_seats") or 1)
+    min_seats = max(1, min_seats_raw)
+
+    filters = ShowFilters(
+        dates=(
+            _flatten_csv_args(args.dates)
+            or tuple(_parse_csv_env(os.environ.get("TARGET_DATES")))
+            or tuple(cfg.get("dates") or ())
+        ),
+        halls=(
+            _flatten_csv_args(args.halls)
+            or tuple(_parse_csv_env(os.environ.get("TARGET_HALLS")))
+            or tuple(cfg.get("halls") or ())
+        ),
+        tiers=(
+            _flatten_csv_args(args.tiers)
+            or tuple(_parse_csv_env(os.environ.get("TARGET_TIERS")))
+            or tuple(cfg.get("tiers") or ())
+        ),
+        venues=(
+            _flatten_csv_args(args.venues)
+            or tuple(_parse_csv_env(os.environ.get("TARGET_VENUES")))
+            or tuple(cfg.get("venues") or ())
+        ),
+        formats=(
+            _flatten_csv_args(args.formats)
+            or tuple(_parse_csv_env(os.environ.get("TARGET_FORMATS")))
+            or tuple(cfg.get("formats") or ())
+        ),
+        min_seats=min_seats,
+    )
+
+    if args.restock:
+        alert_on_restock = True
+    else:
+        env_restock = _parse_bool_env(os.environ.get("ALERT_ON_RESTOCK"))
+        alert_on_restock = (
+            env_restock if env_restock is not None else bool(cfg.get("restock", False))
+        )
+
+    mention = (
+        args.mention
+        or os.environ.get("DISCORD_MENTION")
+        or cfg.get("mention")
+    )
+
     interval = args.interval
-    if args.watch and interval < 10:
-        logger.warning("Interval %ds is below minimum; clamping to 10s.", interval)
-        interval = 10
+    if args.watch and interval < 5:
+        logger.warning("Interval %ds is below minimum; clamping to 5s.", interval)
+        interval = 5
+
+    if filters.is_active:
+        logger.info("Active show filters: %s", filters.describe())
 
     client = StarCineplexClient()
     state = NotificationState(args.state)
@@ -878,6 +1392,9 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run,
                 force=args.force,
                 strict_future=args.strict_future,
+                filters=filters,
+                alert_on_restock=alert_on_restock,
+                mention=mention,
             )
         except (StarCineplexError, ValueError) as exc:
             logger.error("Check cycle failed: %s", exc)
