@@ -7,12 +7,20 @@ services:
       # Optional: override config.json values via environment variables
       # DISCORD_WEBHOOK_URL: "https://discord.com/api/webhooks/..."
       # MOVIES: "https://starcineplex.com/movies/avengers-doomsday"
+      # TARGET_DATES: "2026-12-20"
+      # TARGET_HALLS: "Hall 6"
+      # TARGET_TIERS: "Atmos"
+      # TARGET_VENUES: "Bashundhara"
+      # TARGET_FORMATS: "3D"
+      # MIN_SEATS: "2"
+      # ALERT_ON_RESTOCK: "false"
+      # DISCORD_MENTION: "@everyone"
       STATE_FILE: "/app/data/notified_state.json"
     volumes:
       - ./config.json:/app/config.json:ro
       - notifier_data:/app/data
     # Override default CMD if you want a custom interval or flags:
-    # command: ["--watch", "--interval", "180"]
+    # command: ["--watch", "--interval", "20"]
 
 volumes:
   notifier_data:
