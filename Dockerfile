@@ -9,13 +9,13 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY starcineplex_notifier.py .
+COPY starcineplex_notifier.py docker-entrypoint.sh ./
 
 RUN useradd --create-home --shell /bin/sh appuser \
     && mkdir -p /app/data \
-    && chown -R appuser:appuser /app
+    && chown -R appuser:appuser /app \
+    && sed -i 's/\r$//' /app/docker-entrypoint.sh \
+    && chmod +x /app/docker-entrypoint.sh
 
-USER appuser
-
-ENTRYPOINT ["python", "starcineplex_notifier.py"]
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
 CMD ["--watch", "--interval", "300"]
