@@ -23,6 +23,8 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+__version__ = "0.3.0"
+
 API_BASE_URL = "https://api.kichole.com"
 SITE_BASE_URL = "https://starcineplex.com"
 DHAKA_TZ = timezone(timedelta(hours=6))
@@ -1291,9 +1293,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Evaluate availability and log results without posting to Discord or updating state.",
     )
     parser.add_argument(
+        "--join-queue",
+        action="store_true",
+        help=(
+            "Launch queue-join assist mode (starcineplex_queue_join.py): prioritizes matching shows, "
+            "opens the top seat map in your default browser, plays a 5s alarm, and sends an OS notification."
+        ),
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="Enable verbose DEBUG-level logging.",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     return parser
 
@@ -1321,16 +1337,18 @@ def format_startup_summary(
     force: bool,
     dry_run: bool,
     mention: str | None,
+    join_queue: bool = False,
 ) -> str:
     """Build a human-readable startup banner listing all active settings and filters."""
     mode = f"watch (every {interval}s)" if watch else "single check"
     config_status = "found" if config_path.is_file() else "not found"
     lines = [
         "=" * 64,
-        "Star Cineplex Ticket Notifier - Startup Settings & Filters",
+        f"Star Cineplex Ticket Notifier v{__version__} - Startup Settings & Filters",
         "=" * 64,
         f"Movies         : {', '.join(movies) if movies else '(none)'}",
         f"Mode           : {mode}",
+        f"Join queue     : {join_queue}",
         f"Webhook        : {'(dry-run)' if dry_run else _mask_webhook_url(webhook_url)}",
         f"Config file    : {config_path} ({config_status})",
         f"State file     : {state_path}",
@@ -1680,6 +1698,7 @@ def main(
         force=args.force,
         dry_run=args.dry_run,
         mention=mention,
+        join_queue=args.join_queue,
     )
     print(summary, flush=True)
 
@@ -1689,7 +1708,7 @@ def main(
         movies=movies,
         filters=filters,
         webhook_url=webhook_url,
-        dry_run=args.dry_run,
+        dry_run=args.dry_run or (args.join_queue and not webhook_url),
         watch=args.watch,
         interval=interval,
         pre_errors=pre_errors,
@@ -1704,11 +1723,18 @@ def main(
 
     logger.info("Startup validation passed: all settings and filters verified.")
 
+    if args.join_queue:
+        from starcineplex_queue_join import run_queue_join_cycle
+
+        cycle_fn = run_queue_join_cycle
+    else:
+        cycle_fn = run_check_cycle
+
     state = NotificationState(args.state)
 
     while True:
         try:
-            run_check_cycle(
+            cycle_fn(
                 active_client,
                 movies,
                 webhook_url,
