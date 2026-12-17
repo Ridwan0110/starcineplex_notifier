@@ -579,10 +579,18 @@ class NotificationState:
         return {"notified": {}}
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(
-            json.dumps(self._data, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(
+                json.dumps(self._data, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+        except OSError as exc:
+            logger.error(
+                "Could not persist notification state to '%s' (%s); "
+                "keeping in-memory state for this process.",
+                self.path,
+                exc,
+            )
 
     def was_notified(self, slug: str) -> bool:
         return slug in self._data["notified"]
